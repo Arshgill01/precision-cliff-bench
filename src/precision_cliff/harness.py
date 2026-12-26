@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import json
-from pathlib import Path
 import statistics
 import subprocess
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from precision_cliff.numerics import (
     batch_digest_sha256,
@@ -98,7 +98,7 @@ class TinyCausalLM(nn.Module):
 def _git_sha() -> str:
     try:
         return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
-    except Exception:
+    except (OSError, subprocess.CalledProcessError):
         return "nogit"
 
 
@@ -135,8 +135,8 @@ def _build_base_model(
     seed: int,
 ) -> tuple[nn.Module, int, ModelSpec, bool]:
     """Return (model, vocab_size, model_spec, is_hf)."""
+    torch.manual_seed(seed)
     if model_id == "tiny":
-        torch.manual_seed(seed)
         spec = MODEL_PRESETS["tiny"]
         m = TinyCausalLM(spec.layers, spec.hidden, spec.inter, spec.vocab).to(device=device, dtype=dtype)
         return m, spec.vocab, spec, False
@@ -173,6 +173,8 @@ def _compute_loss(
         if use_chunked_ce and hasattr(model, "model") and hasattr(model, "lm_head"):
             hidden = model.model(input_ids=input_ids, use_cache=False).last_hidden_state
             return chunked_linear_cross_entropy(hidden, model.lm_head.weight, labels, tracker=tracker)
+        if use_chunked_ce:
+            tracker.record("chunked_ce_fallback", "Unsupported HF head, using full CE", expected=False)
         return model(input_ids=input_ids, labels=labels, use_cache=False).loss
 
     assert isinstance(model, TinyCausalLM)
@@ -185,8 +187,10 @@ def _compute_loss(
 
 def _flush_l2(device: torch.device) -> None:
     if device.type == "cuda":
-        # Allocate and zero a 64 MiB buffer to evict L2 between timed repeats.
-        buf = torch.empty((16 * 1024 * 1024,), dtype=torch.int32, device=device)
+        # Best-effort eviction, outside both timing and peak allocation sampling.
+        props = torch.cuda.get_device_properties(device)
+        size = max(64 * 1024**2, 2 * getattr(props, "L2_cache_size", 0))
+        buf = torch.empty(size, dtype=torch.uint8, device=device)
         buf.zero_()
         del buf
 
@@ -210,10 +214,22 @@ def run_single_regime(
     budget: dict[str, float],
     lr: float = 1e-4,
 ) -> tuple[RunRecord, dict[str, Any]]:
+    if seq_len < 2 or warmup_steps < 0 or repeats < 1:
+        raise ValueError("Need shifted tokens, nonnegative warmup and at least one repeat")
+    if measure_steps < 2:
+        raise ValueError("At least two measurement steps are required for LoRA gradients")
+    if any(x.shape != (batch_size, seq_len) or y.shape != x.shape for x, y in batches):
+        raise ValueError("Batch shape mismatch")
+    if len(batches) < measure_steps or batch_digest_sha256(batches[:measure_steps]) != batch_digest:
+        raise ValueError("Batch digest mismatch with supplied batches")
+    if regime != "bf16_eager" and (ref_state is None or ref_state["batch_digest"] != batch_digest):
+        raise ValueError("Missing or mismatched bf16_eager batch digest")
     spec = REGIME_SPECS[regime]
     tracker = FallbackTracker()
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     gpu_name, compute_cap = _device_info(device)
+    if device.type == "cuda" and torch.cuda.get_device_capability(device) < (8, 0):
+        raise ValueError("The BF16 anchor requires a CUDA device with SM80 or newer")
 
     model, _vocab, model_spec, is_hf = _build_base_model(model_id, device, dtype, seed)
     model, precision_mode = apply_precision_lora(
@@ -225,6 +241,7 @@ def run_single_regime(
         tracker=tracker,
         seed=seed,
     )
+    model.train()
     trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
     opt = make_optimizer([p for _, p in trainable], lr=lr, use_fused=spec.use_fused_adamw, device=device, tracker=tracker)
 
@@ -233,27 +250,29 @@ def run_single_regime(
 
     loss_fn = maybe_compile_step(_loss_fn, enable=spec.use_compile, device=device, tracker=tracker)
 
-    if device.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(device)
-        torch.cuda.synchronize(device)
-
-    # Phase A: Deterministic numerical fidelity pass (step-1 loss, step-1 LoRA grads, N-step loss mean).
+    # Phase A also triggers lazy compilation before warmup and timed samples.
     losses: list[float] = []
-    step1_grads: dict[str, torch.Tensor] = {}
+    snapshots = []
 
     for step_idx in range(measure_steps):
-        inp_cpu, lbl_cpu = batches[step_idx % len(batches)]
+        inp_cpu, lbl_cpu = batches[step_idx]
         inp = inp_cpu.to(device, non_blocking=True)
         lbl = lbl_cpu.to(device, non_blocking=True)
         opt.zero_grad(set_to_none=True)
         loss = loss_fn(inp, lbl)
         loss.backward()
-        if step_idx == 0:
-            step1_grads = {
-                n: p.grad.detach().float().cpu().clone()
-                for n, p in trainable
-                if p.grad is not None
-            }
+        if step_idx < 2:
+            if any(p.grad is None for _, p in trainable):
+                raise ValueError("Missing trainable LoRA gradient")
+            grads = {n: p.grad.detach().to("cpu", torch.float32, copy=True) for n, p in trainable}
+            snapshots.append(grads)
+            if step_idx == 1:
+                active = [p.detach().any() for n, p in trainable if n.endswith("lora_B")]
+                step2_b_nonzero = bool(torch.stack(active).all())
+                if not step2_b_nonzero or not any(
+                    g.any() for n, g in grads.items() if n.endswith("lora_A")
+                ):
+                    raise ValueError("Step 2 requires updated LoRA B and nonzero A gradients")
         opt.step()
         losses.append(float(loss.detach().float().item()))
 
@@ -268,6 +287,7 @@ def run_single_regime(
     if device.type == "cuda":
         torch.cuda.synchronize(device)
 
+    peak_bytes = 0
     step_ms_samples: list[float] = []
     tokens_per_step = batch_size * seq_len
     for r_idx in range(repeats):
@@ -275,43 +295,50 @@ def run_single_regime(
         inp_cpu, lbl_cpu = batches[r_idx % len(batches)]
         inp, lbl = inp_cpu.to(device), lbl_cpu.to(device)
         if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
             start_ev = torch.cuda.Event(enable_timing=True)
             end_ev = torch.cuda.Event(enable_timing=True)
-            start_ev.record()
+            stream = torch.cuda.current_stream(device)
+            start_ev.record(stream)
             opt.zero_grad(set_to_none=True)
             loss_fn(inp, lbl).backward()
             opt.step()
-            end_ev.record()
+            end_ev.record(stream)
             torch.cuda.synchronize(device)
             elapsed_ms = float(start_ev.elapsed_time(end_ev))
+            peak_bytes = max(peak_bytes, torch.cuda.max_memory_allocated(device))
         else:
             t0 = time.perf_counter()
             opt.zero_grad(set_to_none=True)
             loss_fn(inp, lbl).backward()
             opt.step()
             elapsed_ms = (time.perf_counter() - t0) * 1e3
-        step_ms_samples.append(max(elapsed_ms, 1e-3))
+        if elapsed_ms <= 0:
+            raise ValueError("Non-positive step time")
+        step_ms_samples.append(elapsed_ms)
 
     tok_s_samples = [tokens_per_step / (ms / 1e3) for ms in step_ms_samples]
-    tok_s_sorted = sorted(tok_s_samples)
-    tok_s_median = float(statistics.median(tok_s_sorted))
-    tok_s_p10 = float(tok_s_sorted[max(0, int(0.1 * (len(tok_s_sorted) - 1)))])
-    tok_s_p90 = float(tok_s_sorted[min(len(tok_s_sorted) - 1, int(0.9 * (len(tok_s_sorted) - 1)))])
-    step_ms_median = float(statistics.median(step_ms_samples))
-
-    peak_hbm_gib = (
-        float(torch.cuda.max_memory_allocated(device)) / (1024**3)
-        if device.type == "cuda"
-        else 0.0
+    tok_s_median = float(statistics.median(tok_s_samples))
+    deciles = (
+        statistics.quantiles(tok_s_samples, n=10, method="inclusive")
+        if repeats > 1 else tok_s_samples
     )
+    tok_s_p10, tok_s_p90 = deciles[0], deciles[-1]
+    step_ms_median = float(statistics.median(step_ms_samples))
+    peak_hbm_gib = peak_bytes / (1024**3)
+
+    if any(e["kind"] == "fp8_mm_fallback" for e in tracker.events):
+        precision_mode = "emulated"
+    elif precision_mode == "native" and any(e["expected"] == "false" for e in tracker.events):
+        precision_mode = "mixed"
 
     # Theoretical roofline pairing if GPU SKU is known.
     roofline_tok_s: float | None = None
     roofline_util_pct: float | None = None
     roofline_regime: str | None = None
     gpu_key = detect_gpu_key(gpu_name)
-    if gpu_key is not None:
-        p_key = "nvfp4" if spec.weight_mode == "fp4_adjoint" else spec.weight_mode
+    if gpu_key is not None and precision_mode == "native":
+        p_key = spec.weight_mode
         est = estimate_step(gpu=GPUS[gpu_key], model=model_spec, tokens=tokens_per_step, precision=p_key)
         roofline_tok_s = float(est["roofline_tok_s"])
         roofline_util_pct = round((tok_s_median / roofline_tok_s) * 100.0, 2) if roofline_tok_s > 0 else None
@@ -320,39 +347,26 @@ def run_single_regime(
     step1_loss = losses[0]
     loss_mean = sum(losses) / len(losses)
 
-    step1_delta: float | None = None
-    mean_delta: float | None = None
-    grad_cos_mean: float | None = None
-    grad_cos_min: float | None = None
-    grad_l2: float | None = None
-    within_budget: bool | None = None
-
-    if ref_state is not None:
-        if ref_state["batch_digest"] != batch_digest:
-            raise ValueError("Batch digest mismatch against bf16_eager reference!")
-        step1_delta = round(relative_delta_pct(step1_loss, ref_state["step1_loss"]), 6)
-        mean_delta = round(relative_delta_pct(loss_mean, ref_state["loss_mean"]), 6)
-        gcmp = compare_grad_snapshots(step1_grads, ref_state["step1_grads"])
-        grad_cos_mean = round(gcmp["grad_cosine_sim_mean"], 6)
-        grad_cos_min = round(gcmp["grad_cosine_sim_min"], 6)
-        grad_l2 = round(gcmp["grad_l2_rel_err"], 6)
-        within_budget = (
-            abs(step1_delta) <= budget["step1_loss_max_rel_delta_pct"]
-            and abs(mean_delta) <= budget["loss_mean_max_rel_delta_pct"]
-            and grad_cos_min >= budget["grad_cosine_sim_min"]
-            and grad_l2 <= budget["grad_l2_rel_err_max"]
-        )
-    elif regime == "bf16_eager":
-        step1_delta = 0.0
-        mean_delta = 0.0
-        grad_cos_mean = 1.0
-        grad_cos_min = 1.0
-        grad_l2 = 0.0
-        within_budget = True
+    step1_delta = relative_delta_pct(step1_loss, ref_state["step1_loss"]) if ref_state else 0.0
+    mean_delta = relative_delta_pct(loss_mean, ref_state["loss_mean"]) if ref_state else 0.0
+    gradient_steps = []
+    for i, grads in enumerate(snapshots):
+        reference = ref_state["snapshots"][i] if ref_state else grads
+        metrics = compare_grad_snapshots(grads, reference)
+        gradient_steps.append(metrics)
+    grad_cos_mean = statistics.mean(g["grad_cosine_sim_mean"] for g in gradient_steps)
+    grad_cos_min = min(g["grad_cosine_sim_min"] for g in gradient_steps)
+    grad_l2 = max(g["grad_l2_rel_err"] for g in gradient_steps)
+    within_budget = (
+        abs(step1_delta) <= budget["step1_loss_max_rel_delta_pct"]
+        and abs(mean_delta) <= budget["loss_mean_max_rel_delta_pct"]
+        and grad_cos_min >= budget["grad_cosine_sim_min"]
+        and grad_l2 <= budget["grad_l2_rel_err_max"]
+    )
 
     record = RunRecord(
         schema_version=1,
-        timestamp_utc=datetime.now(timezone.utc).isoformat(),
+        timestamp_utc=datetime.now(timezone.utc).isoformat(),  # noqa: UP017 (Python 3.10)
         git_sha=_git_sha(),
         status="measured",
         model_id=model_id,
@@ -376,8 +390,8 @@ def run_single_regime(
         roofline_tok_s=roofline_tok_s,
         roofline_util_pct=roofline_util_pct,
         roofline_regime=roofline_regime,
-        step1_loss=round(step1_loss, 6),
-        loss_mean=round(loss_mean, 6),
+        step1_loss=step1_loss,
+        loss_mean=loss_mean,
         step1_loss_rel_delta_pct=step1_delta,
         loss_mean_rel_delta_pct=mean_delta,
         grad_cosine_sim_mean=grad_cos_mean,
@@ -385,18 +399,21 @@ def run_single_regime(
         grad_l2_rel_err=grad_l2,
         within_budget=within_budget,
         fallback_events=tracker.events,
+        notes={
+            "seed": seed,
+            "lora_alpha": lora_alpha,
+            "lr": lr,
+            "gradient_steps": gradient_steps,
+            "step2_lora_B_nonzero": step2_b_nonzero,
+        },
     )
 
     state = {
         "batch_digest": batch_digest,
         "step1_loss": step1_loss,
         "loss_mean": loss_mean,
-        "step1_grads": step1_grads,
+        "snapshots": snapshots,
     }
-
-    del model, opt
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
 
     return record, state
 
@@ -429,7 +446,7 @@ def run_sweep(
         "grad_cosine_sim_min": 0.990,
         "grad_l2_rel_err_max": 0.15,
     }
-    if contract_path and contract_path.exists():
+    if contract_path is not None:
         data = json.loads(contract_path.read_text(encoding="utf-8"))
         budget.update(data.get("precision_budget", {}))
 
@@ -446,6 +463,8 @@ def run_sweep(
 
     for seq_len in seq_lens:
         for batch_size in batch_sizes:
+            if all((model_id, r, seq_len, batch_size, lora_r) in done for r in ordered_regimes):
+                continue
             batches = _make_batches(
                 num_steps=max(measure_steps, warmup_steps, repeats),
                 batch_size=batch_size,
@@ -477,6 +496,8 @@ def run_sweep(
                     ref_state=None if regime == "bf16_eager" else ref_state,
                     budget=budget,
                 )
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
                 if regime == "bf16_eager":
                     ref_state = state
                     if resume and key in done:

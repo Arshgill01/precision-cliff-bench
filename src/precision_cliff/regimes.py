@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import os
-from typing import Callable
+from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from precision_cliff.numerics import (
     quantize_dequantize_e2m1_block16,
@@ -33,7 +34,7 @@ class StrictFallbackError(RuntimeError):
 class FallbackTracker:
     def __init__(self, strict: bool | None = None) -> None:
         if strict is None:
-            strict = os.environ.get("PRECISION_CLIFF_STRICT_FALLBACK", "0") == "1"
+            strict = os.environ.get("PRECISION_CLIFF_STRICT_FALLBACK", "1") != "0"
         self.strict = strict
         self.events: list[dict[str, str]] = []
         self._seen: set[tuple[str, str]] = set()
@@ -75,7 +76,7 @@ def device_supports_native_fp8(device: torch.device) -> bool:
 
 
 def _try_native_fp8_mm(x_2d: torch.Tensor, w_2d: torch.Tensor) -> torch.Tensor | None:
-    """Attempt native rowwise/tensorwise CUDA FP8 GEMM via torch._scaled_mm (SM89+).
+    """Attempt native tensorwise CUDA FP8 GEMM via torch._scaled_mm (SM89+).
 
     Returns None if shape alignment (multiples of 16) or hardware fails so caller can fall back cleanly.
     """
@@ -99,12 +100,14 @@ def _try_native_fp8_mm(x_2d: torch.Tensor, w_2d: torch.Tensor) -> torch.Tensor |
             out_dtype=x_2d.dtype,
         )
         return out[0] if isinstance(out, tuple) else out
-    except Exception:
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except (RuntimeError, TypeError):
         return None
 
 
 class _FrozenLowPLinearFn(torch.autograd.Function):
-    """Frozen base projection with configurable forward/backward precision & INT4 activation saves."""
+    """Frozen base projection with configurable forward/backward precision."""
 
     @staticmethod
     def forward(
@@ -113,7 +116,7 @@ class _FrozenLowPLinearFn(torch.autograd.Function):
         weight: torch.Tensor,
         bias: torch.Tensor | None,
         weight_mode: str,
-        act_compress: str,
+        tracker: FallbackTracker,
         use_native_fp8: bool,
     ) -> torch.Tensor:
         orig_shape = x.shape
@@ -123,6 +126,13 @@ class _FrozenLowPLinearFn(torch.autograd.Function):
         if weight_mode in ("fp8", "fp4_adjoint"):
             if use_native_fp8:
                 out = _try_native_fp8_mm(x_2d, weight)
+                if out is None:
+                    tracker.record(
+                        "fp8_mm_fallback",
+                        f"Native FP8 GEMM failed for {tuple(x_2d.shape)}, {tuple(weight.shape)}",
+                        expected=False,
+                    )
+            ctx.native_forward = out is not None
             if out is None:
                 wq = quantize_dequantize_fp8_e4m3_rowwise(weight)
                 xq = quantize_dequantize_fp8_e4m3_rowwise(x_2d)
@@ -133,20 +143,13 @@ class _FrozenLowPLinearFn(torch.autograd.Function):
         if bias is not None:
             out = out + bias
 
-        # Save activation metadata (frozen weight needs no dW; only dX uses weight).
-        if act_compress == "int4_block32":
-            # Keep compressed activation in ctx to mirror real backward activation-noise semantics.
-            ctx.save_for_backward(weight, quantize_dequantize_int4_block32(x_2d))
-        else:
-            ctx.save_for_backward(weight)
+        ctx.save_for_backward(weight)
         ctx.weight_mode = weight_mode
-        ctx.use_native_fp8 = use_native_fp8
         return out.reshape(*orig_shape[:-1], weight.shape[0])
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        saved = ctx.saved_tensors
-        weight = saved[0]
+        (weight,) = ctx.saved_tensors
         orig_shape = grad_output.shape
         dy_2d = grad_output.reshape(-1, orig_shape[-1])
 
@@ -155,7 +158,9 @@ class _FrozenLowPLinearFn(torch.autograd.Function):
             w_adj = quantize_dequantize_e2m1_block16(weight, block_size=16, frobenius_rescale=True)
             dx_2d = dy_2d @ w_adj
         elif ctx.weight_mode == "fp8":
-            w_adj = quantize_dequantize_fp8_e4m3_rowwise(weight)
+            # Match the tensorwise scale used by _scaled_mm, or the rowwise emulator.
+            rows = weight.reshape(1, -1) if ctx.native_forward else weight
+            w_adj = quantize_dequantize_fp8_e4m3_rowwise(rows).reshape_as(weight)
             dx_2d = dy_2d @ w_adj
         else:
             dx_2d = dy_2d @ weight
@@ -163,16 +168,20 @@ class _FrozenLowPLinearFn(torch.autograd.Function):
         return dx_2d.reshape(*orig_shape[:-1], weight.shape[1]), None, None, None, None, None
 
 
-class _CompressedActSteFn(torch.autograd.Function):
-    """Applies Block-32 INT4 compression to the activation saved for LoRA backward dA/dB."""
+class _SavedInt4LinearFn(torch.autograd.Function):
+    """Only dA consumes the saved input. dB consumes the original A projection."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor) -> torch.Tensor:
-        return x
+    def forward(ctx, x: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(quantize_dequantize_int4_block32(x), a)
+        return F.linear(x, a)
 
     @staticmethod
-    def backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
-        return grad_output
+    def backward(ctx, grad_output: torch.Tensor):
+        saved_x, a = ctx.saved_tensors
+        dy = grad_output.reshape(-1, a.shape[0])
+        dx = grad_output @ a if ctx.needs_input_grad[0] else None
+        return dx, dy.t() @ saved_x.reshape(-1, a.shape[1])
 
 
 class PrecisionLoRALinear(nn.Module):
@@ -185,6 +194,7 @@ class PrecisionLoRALinear(nn.Module):
         alpha: float,
         spec: RegimeSpec,
         use_native_fp8: bool,
+        tracker: FallbackTracker | None = None,
     ) -> None:
         super().__init__()
         self.in_features = base.in_features
@@ -193,6 +203,7 @@ class PrecisionLoRALinear(nn.Module):
         self.scaling = alpha / float(r)
         self.spec = spec
         self.use_native_fp8 = use_native_fp8
+        self.tracker = tracker or FallbackTracker()
 
         self.weight = nn.Parameter(base.weight.detach().clone(), requires_grad=False)
         if base.bias is not None:
@@ -215,14 +226,15 @@ class PrecisionLoRALinear(nn.Module):
                 self.weight,
                 self.bias,
                 self.spec.weight_mode,
-                self.spec.act_compress,
+                self.tracker,
                 self.use_native_fp8,
             )
 
-        # LoRA branch stays in full working precision; under act_compress we inject Block-32 INT4
-        # noise on the input feeding LoRA to reflect compressed SwiGLU/MLP saved activations.
-        x_lora = quantize_dequantize_int4_block32(x) if self.spec.act_compress == "int4_block32" else x
-        lora_out = F.linear(F.linear(x_lora, self.lora_A), self.lora_B) * self.scaling
+        if self.spec.act_compress == "int4_block32":
+            projected = _SavedInt4LinearFn.apply(x, self.lora_A)
+        else:
+            projected = F.linear(x, self.lora_A)
+        lora_out = F.linear(projected, self.lora_B) * self.scaling
         return base_out + lora_out
 
 
@@ -246,11 +258,18 @@ def apply_precision_lora(
     device = next(model.parameters()).device
     native_fp8 = device_supports_native_fp8(device)
 
+    if (spec.weight_mode != "bf16" and device.type == "cuda" and not native_fp8
+            and torch.cuda.get_device_capability(device) >= (8, 9)):
+        tracker.record("fp8_mm_fallback", "Missing torch FP8 support on SM89+", expected=False)
+
     if spec.weight_mode == "bf16":
-        precision_mode = "native"
+        precision_mode = "native" if device.type == "cuda" else "emulated"
+        if device.type != "cuda":
+            tracker.record("fp32_control", "Non-CUDA control runs in FP32")
     elif spec.weight_mode == "fp8":
         if native_fp8:
-            precision_mode = "native" if spec.act_compress == "none" else "mixed"
+            # Only the forward GEMM is native. dX still uses a dequantized weight.
+            precision_mode = "mixed"
         else:
             precision_mode = "emulated"
             tracker.record(
@@ -291,6 +310,7 @@ def apply_precision_lora(
                 alpha=lora_alpha,
                 spec=spec,
                 use_native_fp8=native_fp8,
+                tracker=tracker,
             )
             replacements.append((parent, leaf, wrapped))
 
@@ -313,37 +333,46 @@ def chunked_linear_cross_entropy(
     tracker: FallbackTracker | None = None,
 ) -> torch.Tensor:
     """Memory-bounded chunked linear cross-entropy (uses Liger FLCE on CUDA when available)."""
+    if chunk_rows <= 0:
+        raise ValueError("chunk_rows must be positive")
     # Causal LM shift: hidden[:, :-1] predicts labels[:, 1:].
     h_shift = hidden[:, :-1, :].reshape(-1, hidden.shape[-1])
     y_shift = labels[:, 1:].reshape(-1)
 
+    total_valid = (y_shift != ignore_index).sum()
+    if not total_valid:
+        return h_shift[:0].float().sum() + lm_head_weight[:0].float().sum()
+
     if hidden.is_cuda:
+        tracker = tracker or FallbackTracker()
         try:
             from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss  # type: ignore
+        except ImportError:
+            tracker.record("chunked_ce_fallback", "Optional Liger unavailable, using PyTorch")
+        else:
+            try:
+                loss_fn = LigerFusedLinearCrossEntropyLoss(ignore_index=ignore_index)
+                return loss_fn(lm_head_weight, h_shift, y_shift)
+            except torch.cuda.OutOfMemoryError:
+                raise
+            except (RuntimeError, TypeError) as exc:
+                tracker.record("chunked_ce_fallback", f"Liger failed ({exc})", expected=False)
 
-            loss_fn = LigerFusedLinearCrossEntropyLoss(ignore_index=ignore_index)
-            return loss_fn(lm_head_weight, h_shift, y_shift)
-        except Exception as exc:
-            if tracker is not None:
-                tracker.record("chunked_ce_fallback", f"Liger FLCE unavailable ({exc}); using PyTorch chunked CE", expected=True)
+    # Recompute each chunk on backward so autograd never retains all vocabulary logits.
+    def chunk_loss(h, y):
+        logits = F.linear(h, lm_head_weight).float()
+        return F.cross_entropy(logits, y, ignore_index=ignore_index, reduction="sum")
 
-    # Exact PyTorch chunked linear CE (matches full CE to FP32 machine epsilon without materializing [N, V]).
     n_tokens = h_shift.shape[0]
-    valid_mask = y_shift != ignore_index
-    total_valid = int(valid_mask.sum().item())
-    if total_valid == 0:
-        return hidden.sum() * 0.0
-
     total_loss = hidden.new_zeros((), dtype=torch.float32)
     for start in range(0, n_tokens, chunk_rows):
         end = min(start + chunk_rows, n_tokens)
         h_chunk = h_shift[start:end]
         y_chunk = y_shift[start:end]
-        logits = F.linear(h_chunk, lm_head_weight).float()
-        total_loss = total_loss + F.cross_entropy(
-            logits, y_chunk, ignore_index=ignore_index, reduction="sum"
+        total_loss = total_loss + checkpoint(
+            chunk_loss, h_chunk, y_chunk, use_reentrant=False, preserve_rng_state=False
         )
-    return total_loss / float(total_valid)
+    return total_loss / total_valid
 
 
 def make_optimizer(
@@ -357,7 +386,9 @@ def make_optimizer(
     if use_fused and device.type == "cuda":
         try:
             return torch.optim.AdamW(params, lr=lr, fused=True)
-        except Exception as exc:
+        except torch.cuda.OutOfMemoryError:
+            raise
+        except (RuntimeError, TypeError, ValueError) as exc:
             tracker.record("adamw_fused_fallback", f"fused AdamW failed ({exc}); using standard AdamW", expected=False)
     return torch.optim.AdamW(params, lr=lr)
 
@@ -376,6 +407,8 @@ def maybe_compile_step(
         return fn
     try:
         return torch.compile(fn, mode="default")
-    except Exception as exc:
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except (RuntimeError, TypeError, ValueError) as exc:
         tracker.record("compile_fallback", f"torch.compile unavailable ({exc}); running eager", expected=False)
         return fn
