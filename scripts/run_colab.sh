@@ -100,7 +100,7 @@ cleanup() {
 trap cleanup EXIT
 
 NEW_ARGS=(new -s "$SESSION" --gpu "$GPU")
-if [[ "$GPU" != "L4" ]]; then
+if [[ "$GPU" == "A100" ]]; then
   NEW_ARGS+=(--high-mem)
 fi
 
