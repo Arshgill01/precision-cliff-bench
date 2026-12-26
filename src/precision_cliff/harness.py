@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import gc
 import json
+import os
 from pathlib import Path
 import statistics
 import subprocess
@@ -26,6 +28,8 @@ from precision_cliff.regimes import (
     FallbackTracker,
     apply_precision_lora,
     chunked_linear_cross_entropy,
+    detect_native_fp8_config,
+    int4_saved_activations_context,
     make_optimizer,
     maybe_compile_step,
 )
@@ -96,6 +100,9 @@ class TinyCausalLM(nn.Module):
 
 
 def _git_sha() -> str:
+    env_sha = os.environ.get("PRECISION_CLIFF_GIT_SHA", "").strip()
+    if env_sha:
+        return env_sha
     try:
         return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
     except Exception:
@@ -209,11 +216,15 @@ def run_single_regime(
     ref_state: dict[str, Any] | None,
     budget: dict[str, float],
     lr: float = 1e-4,
+    optimizer_name: str = "adamw",
+    use_cuda_graph: bool = False,
+    release_base_weight: bool = True,
 ) -> tuple[RunRecord, dict[str, Any]]:
     spec = REGIME_SPECS[regime]
     tracker = FallbackTracker()
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     gpu_name, compute_cap = _device_info(device)
+    fp8_scaling_mode, _ = detect_native_fp8_config(device)
 
     model, _vocab, model_spec, is_hf = _build_base_model(model_id, device, dtype, seed)
     model, precision_mode = apply_precision_lora(
@@ -224,14 +235,36 @@ def run_single_regime(
         target_suffixes=LORA_TARGETS,
         tracker=tracker,
         seed=seed,
+        release_base_weight=release_base_weight,
     )
     trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
-    opt = make_optimizer([p for _, p in trainable], lr=lr, use_fused=spec.use_fused_adamw, device=device, tracker=tracker)
+    can_cuda_graph = (
+        use_cuda_graph
+        and device.type == "cuda"
+        and batch_size == 1
+        and regime != "bf16_eager"
+        and not spec.use_compile
+    )
+    opt = make_optimizer(
+        [p for _, p in trainable],
+        lr=lr,
+        use_fused=spec.use_fused_adamw,
+        device=device,
+        tracker=tracker,
+        optimizer_name=optimizer_name,
+        capturable=can_cuda_graph,
+    )
 
     def _loss_fn(inp: torch.Tensor, lbl: torch.Tensor) -> torch.Tensor:
-        return _compute_loss(model, inp, lbl, is_hf=is_hf, use_chunked_ce=spec.use_chunked_ce, tracker=tracker)
+        with int4_saved_activations_context(
+            model,
+            enabled=(spec.act_compress == "int4_block32"),
+            working_dtype=dtype,
+        ):
+            return _compute_loss(model, inp, lbl, is_hf=is_hf, use_chunked_ce=spec.use_chunked_ce, tracker=tracker)
 
-    loss_fn = maybe_compile_step(_loss_fn, enable=spec.use_compile, device=device, tracker=tracker)
+    compile_mode = "reduce-overhead" if (use_cuda_graph and batch_size == 1 and spec.use_compile) else "default"
+    loss_fn = maybe_compile_step(_loss_fn, enable=spec.use_compile, device=device, tracker=tracker, mode=compile_mode)
 
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
@@ -258,12 +291,53 @@ def run_single_regime(
         losses.append(float(loss.detach().float().item()))
 
     # Phase B: Timed throughput repeats after warmup (L2 flushed between repeats on CUDA).
-    for w_idx in range(warmup_steps):
-        inp_cpu, lbl_cpu = batches[w_idx % len(batches)]
-        inp, lbl = inp_cpu.to(device), lbl_cpu.to(device)
-        opt.zero_grad(set_to_none=True)
-        loss_fn(inp, lbl).backward()
-        opt.step()
+    cuda_graph_active = False
+    cuda_graph: torch.cuda.CUDAGraph | None = None
+    static_inp: torch.Tensor | None = None
+    static_lbl: torch.Tensor | None = None
+
+    if can_cuda_graph:
+        try:
+            static_inp = batches[0][0].to(device).clone()
+            static_lbl = batches[0][1].to(device).clone()
+            side_stream = torch.cuda.Stream(device=device)
+            side_stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(side_stream):
+                for w_idx in range(max(warmup_steps, 2)):
+                    inp_cpu, lbl_cpu = batches[w_idx % len(batches)]
+                    static_inp.copy_(inp_cpu)
+                    static_lbl.copy_(lbl_cpu)
+                    opt.zero_grad(set_to_none=True)
+                    loss_fn(static_inp, static_lbl).backward()
+                    opt.step()
+            torch.cuda.current_stream(device).wait_stream(side_stream)
+            torch.cuda.synchronize(device)
+
+            cuda_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cuda_graph):
+                opt.zero_grad(set_to_none=True)
+                g_loss = loss_fn(static_inp, static_lbl)
+                g_loss.backward()
+                opt.step()
+            torch.cuda.synchronize(device)
+            cuda_graph_active = True
+        except Exception as exc:
+            cuda_graph = None
+            static_inp = None
+            static_lbl = None
+            tracker.record(
+                "cuda_graph_fallback",
+                f"Static CUDA graph capture failed ({exc}); using eager timed loop",
+                expected=False,
+            )
+
+    if not cuda_graph_active:
+        for w_idx in range(warmup_steps):
+            inp_cpu, lbl_cpu = batches[w_idx % len(batches)]
+            inp, lbl = inp_cpu.to(device), lbl_cpu.to(device)
+            opt.zero_grad(set_to_none=True)
+            loss_fn(inp, lbl).backward()
+            opt.step()
 
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -273,8 +347,18 @@ def run_single_regime(
     for r_idx in range(repeats):
         _flush_l2(device)
         inp_cpu, lbl_cpu = batches[r_idx % len(batches)]
-        inp, lbl = inp_cpu.to(device), lbl_cpu.to(device)
-        if device.type == "cuda":
+        if cuda_graph_active and cuda_graph is not None and static_inp is not None and static_lbl is not None:
+            static_inp.copy_(inp_cpu, non_blocking=True)
+            static_lbl.copy_(lbl_cpu, non_blocking=True)
+            start_ev = torch.cuda.Event(enable_timing=True)
+            end_ev = torch.cuda.Event(enable_timing=True)
+            start_ev.record()
+            cuda_graph.replay()
+            end_ev.record()
+            torch.cuda.synchronize(device)
+            elapsed_ms = float(start_ev.elapsed_time(end_ev))
+        elif device.type == "cuda":
+            inp, lbl = inp_cpu.to(device), lbl_cpu.to(device)
             start_ev = torch.cuda.Event(enable_timing=True)
             end_ev = torch.cuda.Event(enable_timing=True)
             start_ev.record()
@@ -285,6 +369,7 @@ def run_single_regime(
             torch.cuda.synchronize(device)
             elapsed_ms = float(start_ev.elapsed_time(end_ev))
         else:
+            inp, lbl = inp_cpu.to(device), lbl_cpu.to(device)
             t0 = time.perf_counter()
             opt.zero_grad(set_to_none=True)
             loss_fn(inp, lbl).backward()
@@ -385,6 +470,12 @@ def run_single_regime(
         grad_l2_rel_err=grad_l2,
         within_budget=within_budget,
         fallback_events=tracker.events,
+        notes={
+            "optimizer": optimizer_name,
+            "cuda_graph": cuda_graph_active,
+            "fp8_scaling_mode": fp8_scaling_mode if spec.weight_mode in ("fp8", "fp4_adjoint") else None,
+            "release_base_weight": release_base_weight,
+        },
     )
 
     state = {
@@ -394,7 +485,8 @@ def run_single_regime(
         "step1_grads": step1_grads,
     }
 
-    del model, opt
+    del model, opt, cuda_graph, static_inp, static_lbl
+    gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
@@ -417,12 +509,17 @@ def run_sweep(
     resume: bool,
     device_str: str = "auto",
     contract_path: Path | None = None,
+    lr: float = 1e-4,
+    optimizer_name: str = "adamw",
+    use_cuda_graph: bool = False,
+    release_base_weight: bool = True,
 ) -> list[RunRecord]:
     if device_str == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
         device = torch.device(device_str)
 
+    gpu_name, compute_cap = _device_info(device)
     budget = {
         "step1_loss_max_rel_delta_pct": 0.50,
         "loss_mean_max_rel_delta_pct": 0.50,
@@ -446,6 +543,9 @@ def run_sweep(
 
     for seq_len in seq_lens:
         for batch_size in batch_sizes:
+            if resume and all((model_id, r, seq_len, batch_size, lora_r) in done for r in ordered_regimes):
+                continue
+
             batches = _make_batches(
                 num_steps=max(measure_steps, warmup_steps, repeats),
                 batch_size=batch_size,
@@ -460,34 +560,89 @@ def run_sweep(
                 key = (model_id, regime, seq_len, batch_size, lora_r)
                 if resume and key in done and regime != "bf16_eager":
                     continue
-                record, state = run_single_regime(
-                    model_id=model_id,
-                    regime=regime,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    lora_r=lora_r,
-                    lora_alpha=lora_alpha,
-                    warmup_steps=warmup_steps,
-                    measure_steps=measure_steps,
-                    repeats=repeats,
-                    seed=seed,
-                    device=device,
-                    batches=batches,
-                    batch_digest=digest,
-                    ref_state=None if regime == "bf16_eager" else ref_state,
-                    budget=budget,
-                )
+                try:
+                    record, state = run_single_regime(
+                        model_id=model_id,
+                        regime=regime,
+                        seq_len=seq_len,
+                        batch_size=batch_size,
+                        lora_r=lora_r,
+                        lora_alpha=lora_alpha,
+                        warmup_steps=warmup_steps,
+                        measure_steps=measure_steps,
+                        repeats=repeats,
+                        seed=seed,
+                        device=device,
+                        batches=batches,
+                        batch_digest=digest,
+                        ref_state=None if regime == "bf16_eager" else ref_state,
+                        budget=budget,
+                        lr=lr,
+                        optimizer_name=optimizer_name,
+                        use_cuda_graph=use_cuda_graph,
+                        release_base_weight=release_base_weight,
+                    )
+                except RuntimeError as exc:
+                    is_oom = isinstance(exc, torch.cuda.OutOfMemoryError) or "out of memory" in str(exc).lower()
+                    if not is_oom:
+                        raise
+                    gc.collect()
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    err_rec = RunRecord(
+                        schema_version=1,
+                        timestamp_utc=datetime.now(timezone.utc).isoformat(),
+                        git_sha=_git_sha(),
+                        status="error",
+                        model_id=model_id,
+                        regime=regime,
+                        precision_mode="unknown",
+                        gpu_name=gpu_name,
+                        compute_cap=compute_cap,
+                        device_type=device.type,
+                        seq_len=seq_len,
+                        batch_size=batch_size,
+                        lora_r=lora_r,
+                        warmup_steps=warmup_steps,
+                        measure_steps=measure_steps,
+                        repeats=repeats,
+                        batch_digest_sha256=digest,
+                        tok_s_median=0.0,
+                        tok_s_p10=0.0,
+                        tok_s_p90=0.0,
+                        step_ms_median=0.0,
+                        peak_hbm_gib=0.0,
+                        error_message=f"CUDA OOM: {exc}",
+                        notes={"optimizer": optimizer_name, "cuda_graph": use_cuda_graph},
+                    )
+                    append_record(out_path, err_rec)
+                    written.append(err_rec)
+                    print(
+                        f"[{regime:18s} | seq={seq_len:4d} b={batch_size} | ERROR   ] OOM ({exc})",
+                        flush=True,
+                    )
+                    continue
+
                 if regime == "bf16_eager":
                     ref_state = state
                     if resume and key in done:
                         continue
                 append_record(out_path, record)
                 written.append(record)
+                dl_str = (
+                    f"{record.loss_mean_rel_delta_pct:+.4f}%"
+                    if record.loss_mean_rel_delta_pct is not None
+                    else "n/a"
+                )
+                gc_str = (
+                    f"{record.grad_cosine_sim_min:.5f}"
+                    if record.grad_cosine_sim_min is not None
+                    else "n/a"
+                )
                 print(
                     f"[{regime:18s} | seq={seq_len:4d} b={batch_size} | {record.precision_mode:8s}] "
                     f"{record.tok_s_median:9.1f} tok/s | HBM={record.peak_hbm_gib:5.2f} GiB | "
-                    f"dLoss={record.loss_mean_rel_delta_pct:+.4f}% | "
-                    f"gCosMin={record.grad_cosine_sim_min:.5f} | budget={record.within_budget}",
+                    f"dLoss={dl_str} | gCosMin={gc_str} | budget={record.within_budget}",
                     flush=True,
                 )
     return written
@@ -505,6 +660,10 @@ def main() -> None:
     p.add_argument("--steps", type=int, default=4)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--seed", type=int, default=1337)
+    p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--optimizer", default="adamw", choices=("adamw", "muon"))
+    p.add_argument("--cuda-graph", action="store_true", help="Enable static CUDA graph capture for batch=1 timed repeats")
+    p.add_argument("--keep-base-weight", action="store_true", help="Keep BF16 shadow weights alongside FP8/FP4 caches")
     p.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda", "mps"))
     p.add_argument("--out", type=Path, default=Path("results/sweep.jsonl"))
     p.add_argument("--resume", action="store_true")
@@ -526,6 +685,10 @@ def main() -> None:
         resume=args.resume,
         device_str=args.device,
         contract_path=args.contract,
+        lr=args.lr,
+        optimizer_name=args.optimizer,
+        use_cuda_graph=args.cuda_graph,
+        release_base_weight=not args.keep_base_weight,
     )
 
 
