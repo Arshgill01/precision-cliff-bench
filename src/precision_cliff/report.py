@@ -168,7 +168,14 @@ def _evaluate_records(
                     r.batch_digest_sha256 == baseline.batch_digest_sha256
                 )
 
+            unanchored = (baseline is None and r.regime != "bf16_eager") or (
+                r.within_budget is None
+                and not _is_finite(r.grad_cosine_sim_min)
+                and not _is_finite(r.loss_mean_rel_delta_pct)
+            )
             violations: list[str] = []
+            if unanchored:
+                violations.append("unanchored")
             if not digest_ok:
                 violations.append("digest_mismatch")
             if _is_finite(r.step1_loss_rel_delta_pct) and abs(float(r.step1_loss_rel_delta_pct)) > step1_cap:
@@ -242,6 +249,7 @@ def _evaluate_records(
                 "grad_cosine_sim_min": r.grad_cosine_sim_min,
                 "grad_l2_rel_err": r.grad_l2_rel_err,
                 "within_budget": r.within_budget,
+                "unanchored": unanchored,
                 "effective_within_budget": effective_within_budget,
                 "budget_violations": violations,
                 "silent_grad_rotation": silent_grad_rotation,
@@ -286,7 +294,11 @@ def _evaluate_records(
             winner["is_recommended"] = True
 
         emulated_excluded = [e["regime"] for e in slice_entries if e["is_emulated"]]
-        cliff_regimes = [e["regime"] for e in slice_entries if not e["effective_within_budget"]]
+        cliff_regimes = [
+            e["regime"]
+            for e in slice_entries
+            if not e["effective_within_budget"] and not e["unanchored"]
+        ]
         rotated_regimes = [e["regime"] for e in slice_entries if e["silent_grad_rotation"]]
 
         rec_obj = _build_recommendation(
@@ -565,7 +577,11 @@ def render_markdown(
             if _is_finite(e["grad_cosine_sim_min"])
             else "—"
         )
-        ok = "PASS" if e["effective_within_budget"] else "CLIFF"
+        ok = (
+            "UNANCHORED"
+            if e.get("unanchored")
+            else ("PASS" if e["effective_within_budget"] else "CLIFF")
+        )
         lines.append(
             f"| `{e['regime']}` | `{e['precision_mode']}` | `{e['shape']}` "
             f"| {e['tok_s_median']:.1f} | {util} | {e['peak_hbm_gib']:.2f} | {dl} | {gc} | {ok} |"
@@ -1158,6 +1174,8 @@ def _render_hbm_table_rows_html(slice_entries: list[dict[str, Any]]) -> str:
         # Budget status pill
         if not e["digest_parity_ok"]:
             status_html = '<span class="tag cliff">DIGEST ERR</span>'
+        elif e.get("unanchored"):
+            status_html = '<span class="tag emul" title="BF16 eager anchor OOMd; memory-unlock run without BF16 parity metrics">UNANCHORED</span>'
         elif e["effective_within_budget"]:
             status_html = '<span class="tag pass">PASS</span>'
         elif e["silent_grad_rotation"]:
@@ -2258,6 +2276,7 @@ def render_html(
 
       let stHtml = '<span class="tag cliff">CLIFF</span>';
       if (!e.digest_parity_ok) stHtml = '<span class="tag cliff">DIGEST ERR</span>';
+      else if (e.unanchored) stHtml = '<span class="tag emul" title="BF16 eager anchor OOMd; memory-unlock run without BF16 parity metrics">UNANCHORED</span>';
       else if (e.effective_within_budget) stHtml = '<span class="tag pass">PASS</span>';
       else if (e.silent_grad_rotation) stHtml = '<span class="tag cliff" title="Loss delta passed, but LoRA gradient cosine dropped below threshold">ROTATED</span>';
 

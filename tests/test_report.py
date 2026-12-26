@@ -371,3 +371,37 @@ def test_cli_generates_md_html_and_comp_table(tmp_path: Path, monkeypatch):
     assert html_out.exists() and len(_extract_svgs(html_out.read_text(encoding="utf-8"))) == 2
     comp_data = json.loads(comp_out.read_text(encoding="utf-8"))
     assert len(comp_data["recommendations"]) == 6
+
+
+def test_unanchored_oom_unlock_never_labeled_pass():
+    recs = [
+        _make_record(
+            regime="bf16_eager",
+            seq_len=8192,
+            status="error",
+            precision_mode="unknown",
+            tok_s_median=0.0,
+            peak_hbm_gib=0.0,
+            error_message="CUDA OOM",
+        ),
+        _make_record(
+            regime="fp8_base_act_int4",
+            seq_len=8192,
+            precision_mode="mixed",
+            tok_s_median=2880.1,
+            peak_hbm_gib=14.28,
+            step1_loss_rel_delta_pct=None,
+            loss_mean_rel_delta_pct=None,
+            grad_cosine_sim_min=None,
+            grad_cosine_sim_mean=None,
+            grad_l2_rel_err=None,
+            within_budget=None,
+        ),
+    ]
+    tbl = export_comp_table(recs)
+    assert tbl["recommendations"][0]["recommended_regime"] is None
+    assert tbl["entries"][0]["unanchored"] is True
+    assert tbl["entries"][0]["effective_within_budget"] is False
+    md = render_markdown(recs)
+    assert "UNANCHORED" in md
+    assert "| PASS |" not in md

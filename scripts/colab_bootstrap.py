@@ -64,18 +64,25 @@ def _verify_cuda_kernels(device) -> None:
 
     torch.manual_seed(0)
     h = torch.randn((2, 17, 64), device=device, dtype=torch.bfloat16, requires_grad=True)
-    w = torch.randn((256, 64), device=device, dtype=torch.bfloat16)
+    w_train = torch.randn((256, 64), device=device, dtype=torch.bfloat16, requires_grad=True)
+    w_frozen = w_train.detach().clone()
     y = torch.randint(0, 256, (2, 17), device=device, dtype=torch.long)
     tracker = FallbackTracker(strict=False)
-    loss_ce = chunked_linear_cross_entropy(h, w, y, tracker=tracker)
-    loss_ce.backward()
+    # Verify Liger FLCE (trainable head) AND exact frozen-head chunked CE.
+    loss_liger = chunked_linear_cross_entropy(h, w_train, y, tracker=tracker)
+    loss_liger.backward()
+    h2 = h.detach().clone().requires_grad_(True)
+    loss_frozen = chunked_linear_cross_entropy(h2, w_frozen, y, chunk_rows=16, tracker=tracker)
+    loss_frozen.backward()
     with torch.no_grad():
-        logits_ref = F.linear(h[:, :-1, :].float(), w.float())
+        logits_ref = F.linear(h[:, :-1, :].float(), w_frozen.float())
         loss_ref = F.cross_entropy(logits_ref.reshape(-1, 256), y[:, 1:].reshape(-1))
-        ce_rel_err = abs(float(loss_ce.item()) - float(loss_ref.item())) / max(abs(float(loss_ref.item())), 1e-6)
+        liger_rel_err = abs(float(loss_liger.item()) - float(loss_ref.item())) / max(abs(float(loss_ref.item())), 1e-6)
+        frozen_rel_err = abs(float(loss_frozen.item()) - float(loss_ref.item())) / max(abs(float(loss_ref.item())), 1e-6)
     flce_status = "Liger-FLCE" if not tracker.events else f"PyTorch-fallback ({tracker.events[0]['reason']})"
     print(
-        f"=== Chunked CE Check: {flce_status} | liger-kernel={liger_ver} | rel_err={ce_rel_err:.6f} ===",
+        f"=== Chunked CE Check: {flce_status} (rel_err={liger_rel_err:.6f}) | "
+        f"Frozen-Chunked-CE (rel_err={frozen_rel_err:.6f}) | liger-kernel={liger_ver} ===",
         flush=True,
     )
 
