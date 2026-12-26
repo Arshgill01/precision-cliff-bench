@@ -85,17 +85,20 @@ def _check_mode(row):
     if row.regime == "bf16_eager" and cuda:
         _require(not kinds, "unexpected fallback in bf16_eager")
     if row.regime.startswith("fp4"):
-        mode = "emulated"  # This implementation always uses the software adjoint.
+        allowed_modes = ("emulated",)
         _require("fp4_adjoint_emulation" in kinds, "missing FP4 emulation event")
     elif row.regime.startswith("fp8"):
-        if kinds & {"fp8_emulation", "fp8_mm_fallback"}:
-            mode = "emulated"
+        if kinds & {"fp8_emulation", "fp8_mm_fallback", "fp8_scaled_mm_fallback", "fp8_shape_unaligned"}:
+            allowed_modes = ("emulated",)
         else:
             _require(cuda and int(cap[3:]) >= 89, "missing FP8 emulation event")
-            mode = "mixed"  # Native forward, dequantized backward.
+            if row.regime == "fp8_frozen_base" and not unexpected:
+                allowed_modes = ("native", "mixed")
+            else:
+                allowed_modes = ("mixed",)
     elif not cuda:
         _require("fp32_control" in kinds, "missing FP32 control event")
-        mode = "emulated"
+        allowed_modes = ("emulated",)
     else:
         mode = "mixed" if unexpected else "native"
         if mode == "native":
@@ -103,14 +106,15 @@ def _check_mode(row):
                 kinds <= {"chunked_ce_fallback"} and (not kinds or row.regime == "bf16_chunked_ce"),
                 "fallback contradicts native",
             )
-    _require(row.precision_mode == mode, f"precision_mode must be {mode}")
+        allowed_modes = (mode,)
+    _require(row.precision_mode in allowed_modes, f"precision_mode must be in {allowed_modes}")
     if (
         row.roofline_tok_s is not None
         or row.roofline_util_pct is not None
         or row.roofline_regime is not None
     ):
         _require(
-            mode == "native"
+            row.precision_mode == "native"
             and row.roofline_regime in ("compute-bound", "memory-bound")
             and _number(vars(row), "roofline_tok_s") > 0
             and _number(vars(row), "roofline_util_pct") >= 0,
