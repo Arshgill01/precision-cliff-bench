@@ -324,3 +324,30 @@ def test_run_colab_script_cli_validation():
     bad_gpu = subprocess.run(["bash", str(script), "--gpu", "INVALID"], capture_output=True, text=True)
     assert bad_gpu.returncode == 2
     assert "Unsupported --gpu" in bad_gpu.stderr
+
+
+def test_frozen_chunked_ce_matches_full_ce_with_ignore_index():
+    from precision_cliff.regimes import chunked_linear_cross_entropy
+
+    torch.manual_seed(9)
+    h1 = torch.randn(2, 19, 64, requires_grad=True)
+    h2 = h1.detach().clone().requires_grad_(True)
+    w = torch.randn(128, 64)  # frozen (requires_grad=False)
+    y = torch.randint(0, 128, (2, 19))
+    y[:, -4:] = -100  # masked padding tokens
+
+    loss_chunked = chunked_linear_cross_entropy(h1, w, y, chunk_rows=7, ignore_index=-100)
+    loss_chunked.backward()
+
+    logits_ref = F.linear(h2[:, :-1, :], w).float()
+    loss_ref = F.cross_entropy(logits_ref.reshape(-1, 128), y[:, 1:].reshape(-1), ignore_index=-100)
+    loss_ref.backward()
+
+    torch.testing.assert_close(loss_chunked, loss_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(h1.grad, h2.grad, rtol=1e-5, atol=1e-5)
+    # Also verify all-ignored labels return exact 0 loss and 0 grad without NaN.
+    h3 = torch.randn(1, 5, 64, requires_grad=True)
+    y_all_ign = torch.full((1, 5), -100, dtype=torch.long)
+    l0 = chunked_linear_cross_entropy(h3, w, y_all_ign, chunk_rows=2, ignore_index=-100)
+    l0.backward()
+    assert l0.item() == 0.0 and torch.isfinite(h3.grad).all() and h3.grad.abs().max().item() == 0.0
