@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "project": "precision-cliff-bench",
+  "precision_budget": {
+    "step1_loss_max_rel_delta_pct": 0.50,
+    "loss_mean_max_rel_delta_pct": 0.50,
+    "grad_cosine_sim_min": 0.990,
+    "grad_l2_rel_err_max": 0.15,
+    "require_identical_batch_digest": true
+  },
+  "default_gpu_sweep": {
+    "model_id": "Qwen/Qwen2.5-1.5B",
+    "lora_r": 32,
+    "lora_alpha": 64,
+    "seq_lens": [1024, 4096, 8192],
+    "batch_sizes": [1, 4],
+    "warmup_steps": 3,
+    "measure_steps": 12,
+    "repeats": 3,
+    "seed": 1337
+  },
+  "smoke_gpu_sweep": {
+    "model_id": "Qwen/Qwen2.5-1.5B",
+    "lora_r": 16,
+    "lora_alpha": 32,
+    "seq_lens": [1024, 4096],
+    "batch_sizes": [1],
+    "warmup_steps": 2,
+    "measure_steps": 6,
+    "repeats": 2,
+    "seed": 1337
+  },
+  "regimes": [
+    "bf16_eager",
+    "bf16_compiled",
+    "bf16_chunked_ce",
+    "fp8_frozen_base",
+    "fp8_base_act_int4",
+    "fp4_e2m1_adjoint"
+  ],
+  "fallback_policy": {
+    "strict_in_dev": true,
+    "never_label_emulated_as_native": true
+  }
+}

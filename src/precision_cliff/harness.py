@@ -1,0 +1,533 @@
+"""End-to-end LoRA SFT precision-cliff sweep harness (tiny offline Tier-0 + HF GPU)."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import statistics
+import subprocess
+import time
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from precision_cliff.numerics import (
+    batch_digest_sha256,
+    compare_grad_snapshots,
+    relative_delta_pct,
+)
+from precision_cliff.regimes import (
+    ALL_REGIMES,
+    REGIME_SPECS,
+    FallbackTracker,
+    apply_precision_lora,
+    chunked_linear_cross_entropy,
+    make_optimizer,
+    maybe_compile_step,
+)
+from precision_cliff.roofline import GPUS, MODEL_PRESETS, ModelSpec, detect_gpu_key, estimate_step
+from precision_cliff.schema import RunRecord, append_record, completed_keys
+
+LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+
+
+class _RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rms = torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (x.float() * rms).to(x.dtype) * self.weight
+
+
+class _TinyBlock(nn.Module):
+    """Minimal SwiGLU transformer block with standard q/k/v/o + gate/up/down projection names."""
+
+    def __init__(self, hidden: int, inter: int, n_heads: int = 4) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.head_dim = hidden // n_heads
+        self.norm1 = _RMSNorm(hidden)
+        self.q_proj = nn.Linear(hidden, hidden, bias=False)
+        self.k_proj = nn.Linear(hidden, hidden, bias=False)
+        self.v_proj = nn.Linear(hidden, hidden, bias=False)
+        self.o_proj = nn.Linear(hidden, hidden, bias=False)
+        self.norm2 = _RMSNorm(hidden)
+        self.gate_proj = nn.Linear(hidden, inter, bias=False)
+        self.up_proj = nn.Linear(hidden, inter, bias=False)
+        self.down_proj = nn.Linear(inter, hidden, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, s, h = x.shape
+        h1 = self.norm1(x)
+        q = self.q_proj(h1).view(b, s, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(h1).view(b, s, self.n_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(h1).view(b, s, self.n_heads, self.head_dim).transpose(1, 2)
+        attn = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        attn = attn.transpose(1, 2).contiguous().view(b, s, h)
+        x = x + self.o_proj(attn)
+        h2 = self.norm2(x)
+        mlp = self.down_proj(F.silu(self.gate_proj(h2)) * self.up_proj(h2))
+        return x + mlp
+
+
+class TinyCausalLM(nn.Module):
+    """Offline 4-layer SwiGLU CausalLM for $0 Tier-0 parity and regression tests."""
+
+    def __init__(self, layers: int = 4, hidden: int = 256, inter: int = 768, vocab: int = 4096) -> None:
+        super().__init__()
+        self.embed = nn.Embedding(vocab, hidden)
+        self.layers = nn.ModuleList([_TinyBlock(hidden, inter) for _ in range(layers)])
+        self.norm = _RMSNorm(hidden)
+        self.lm_head = nn.Linear(hidden, vocab, bias=False)
+        self.vocab_size = vocab
+
+    def forward_hidden(self, input_ids: torch.Tensor) -> torch.Tensor:
+        x = self.embed(input_ids)
+        for layer in self.layers:
+            x = layer(x)
+        return self.norm(x)
+
+
+def _git_sha() -> str:
+    try:
+        return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
+    except Exception:
+        return "nogit"
+
+
+def _device_info(device: torch.device) -> tuple[str, str]:
+    if device.type == "cuda" and torch.cuda.is_available():
+        name = torch.cuda.get_device_name(device)
+        cap = torch.cuda.get_device_capability(device)
+        return name, f"sm_{cap[0]}{cap[1]}"
+    if device.type == "mps":
+        return "Apple-MPS", "mps"
+    return "CPU", "cpu"
+
+
+def _make_batches(
+    *,
+    num_steps: int,
+    batch_size: int,
+    seq_len: int,
+    vocab_size: int,
+    seed: int,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    batches: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for _ in range(num_steps):
+        ids = torch.randint(0, vocab_size, (batch_size, seq_len), generator=g, dtype=torch.long)
+        batches.append((ids, ids.clone()))
+    return batches
+
+
+def _build_base_model(
+    model_id: str,
+    device: torch.device,
+    dtype: torch.dtype,
+    seed: int,
+) -> tuple[nn.Module, int, ModelSpec, bool]:
+    """Return (model, vocab_size, model_spec, is_hf)."""
+    if model_id == "tiny":
+        torch.manual_seed(seed)
+        spec = MODEL_PRESETS["tiny"]
+        m = TinyCausalLM(spec.layers, spec.hidden, spec.inter, spec.vocab).to(device=device, dtype=dtype)
+        return m, spec.vocab, spec, False
+
+    from transformers import AutoModelForCausalLM  # type: ignore
+
+    m = AutoModelForCausalLM.from_pretrained(
+        model_id,
+        torch_dtype=dtype,
+        attn_implementation="sdpa",
+    ).to(device=device)
+    m.config.use_cache = False
+    cfg = m.config
+    spec = ModelSpec(
+        name=model_id,
+        layers=int(cfg.num_hidden_layers),
+        hidden=int(cfg.hidden_size),
+        inter=int(cfg.intermediate_size),
+        vocab=int(cfg.vocab_size),
+    )
+    return m, int(cfg.vocab_size), spec, True
+
+
+def _compute_loss(
+    model: nn.Module,
+    input_ids: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    is_hf: bool,
+    use_chunked_ce: bool,
+    tracker: FallbackTracker,
+) -> torch.Tensor:
+    if is_hf:
+        if use_chunked_ce and hasattr(model, "model") and hasattr(model, "lm_head"):
+            hidden = model.model(input_ids=input_ids, use_cache=False).last_hidden_state
+            return chunked_linear_cross_entropy(hidden, model.lm_head.weight, labels, tracker=tracker)
+        return model(input_ids=input_ids, labels=labels, use_cache=False).loss
+
+    assert isinstance(model, TinyCausalLM)
+    hidden = model.forward_hidden(input_ids)
+    if use_chunked_ce:
+        return chunked_linear_cross_entropy(hidden, model.lm_head.weight, labels, chunk_rows=64, tracker=tracker)
+    logits = F.linear(hidden[:, :-1, :], model.lm_head.weight).float()
+    return F.cross_entropy(logits.reshape(-1, logits.shape[-1]), labels[:, 1:].reshape(-1))
+
+
+def _flush_l2(device: torch.device) -> None:
+    if device.type == "cuda":
+        # Allocate and zero a 64 MiB buffer to evict L2 between timed repeats.
+        buf = torch.empty((16 * 1024 * 1024,), dtype=torch.int32, device=device)
+        buf.zero_()
+        del buf
+
+
+def run_single_regime(
+    *,
+    model_id: str,
+    regime: str,
+    seq_len: int,
+    batch_size: int,
+    lora_r: int,
+    lora_alpha: float,
+    warmup_steps: int,
+    measure_steps: int,
+    repeats: int,
+    seed: int,
+    device: torch.device,
+    batches: list[tuple[torch.Tensor, torch.Tensor]],
+    batch_digest: str,
+    ref_state: dict[str, Any] | None,
+    budget: dict[str, float],
+    lr: float = 1e-4,
+) -> tuple[RunRecord, dict[str, Any]]:
+    spec = REGIME_SPECS[regime]
+    tracker = FallbackTracker()
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    gpu_name, compute_cap = _device_info(device)
+
+    model, _vocab, model_spec, is_hf = _build_base_model(model_id, device, dtype, seed)
+    model, precision_mode = apply_precision_lora(
+        model,
+        spec=spec,
+        lora_r=lora_r,
+        lora_alpha=lora_alpha,
+        target_suffixes=LORA_TARGETS,
+        tracker=tracker,
+        seed=seed,
+    )
+    trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+    opt = make_optimizer([p for _, p in trainable], lr=lr, use_fused=spec.use_fused_adamw, device=device, tracker=tracker)
+
+    def _loss_fn(inp: torch.Tensor, lbl: torch.Tensor) -> torch.Tensor:
+        return _compute_loss(model, inp, lbl, is_hf=is_hf, use_chunked_ce=spec.use_chunked_ce, tracker=tracker)
+
+    loss_fn = maybe_compile_step(_loss_fn, enable=spec.use_compile, device=device, tracker=tracker)
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+        torch.cuda.synchronize(device)
+
+    # Phase A: Deterministic numerical fidelity pass (step-1 loss, step-1 LoRA grads, N-step loss mean).
+    losses: list[float] = []
+    step1_grads: dict[str, torch.Tensor] = {}
+
+    for step_idx in range(measure_steps):
+        inp_cpu, lbl_cpu = batches[step_idx % len(batches)]
+        inp = inp_cpu.to(device, non_blocking=True)
+        lbl = lbl_cpu.to(device, non_blocking=True)
+        opt.zero_grad(set_to_none=True)
+        loss = loss_fn(inp, lbl)
+        loss.backward()
+        if step_idx == 0:
+            step1_grads = {
+                n: p.grad.detach().float().cpu().clone()
+                for n, p in trainable
+                if p.grad is not None
+            }
+        opt.step()
+        losses.append(float(loss.detach().float().item()))
+
+    # Phase B: Timed throughput repeats after warmup (L2 flushed between repeats on CUDA).
+    for w_idx in range(warmup_steps):
+        inp_cpu, lbl_cpu = batches[w_idx % len(batches)]
+        inp, lbl = inp_cpu.to(device), lbl_cpu.to(device)
+        opt.zero_grad(set_to_none=True)
+        loss_fn(inp, lbl).backward()
+        opt.step()
+
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+    step_ms_samples: list[float] = []
+    tokens_per_step = batch_size * seq_len
+    for r_idx in range(repeats):
+        _flush_l2(device)
+        inp_cpu, lbl_cpu = batches[r_idx % len(batches)]
+        inp, lbl = inp_cpu.to(device), lbl_cpu.to(device)
+        if device.type == "cuda":
+            start_ev = torch.cuda.Event(enable_timing=True)
+            end_ev = torch.cuda.Event(enable_timing=True)
+            start_ev.record()
+            opt.zero_grad(set_to_none=True)
+            loss_fn(inp, lbl).backward()
+            opt.step()
+            end_ev.record()
+            torch.cuda.synchronize(device)
+            elapsed_ms = float(start_ev.elapsed_time(end_ev))
+        else:
+            t0 = time.perf_counter()
+            opt.zero_grad(set_to_none=True)
+            loss_fn(inp, lbl).backward()
+            opt.step()
+            elapsed_ms = (time.perf_counter() - t0) * 1e3
+        step_ms_samples.append(max(elapsed_ms, 1e-3))
+
+    tok_s_samples = [tokens_per_step / (ms / 1e3) for ms in step_ms_samples]
+    tok_s_sorted = sorted(tok_s_samples)
+    tok_s_median = float(statistics.median(tok_s_sorted))
+    tok_s_p10 = float(tok_s_sorted[max(0, int(0.1 * (len(tok_s_sorted) - 1)))])
+    tok_s_p90 = float(tok_s_sorted[min(len(tok_s_sorted) - 1, int(0.9 * (len(tok_s_sorted) - 1)))])
+    step_ms_median = float(statistics.median(step_ms_samples))
+
+    peak_hbm_gib = (
+        float(torch.cuda.max_memory_allocated(device)) / (1024**3)
+        if device.type == "cuda"
+        else 0.0
+    )
+
+    # Theoretical roofline pairing if GPU SKU is known.
+    roofline_tok_s: float | None = None
+    roofline_util_pct: float | None = None
+    roofline_regime: str | None = None
+    gpu_key = detect_gpu_key(gpu_name)
+    if gpu_key is not None:
+        p_key = "nvfp4" if spec.weight_mode == "fp4_adjoint" else spec.weight_mode
+        est = estimate_step(gpu=GPUS[gpu_key], model=model_spec, tokens=tokens_per_step, precision=p_key)
+        roofline_tok_s = float(est["roofline_tok_s"])
+        roofline_util_pct = round((tok_s_median / roofline_tok_s) * 100.0, 2) if roofline_tok_s > 0 else None
+        roofline_regime = str(est["regime"])
+
+    step1_loss = losses[0]
+    loss_mean = sum(losses) / len(losses)
+
+    step1_delta: float | None = None
+    mean_delta: float | None = None
+    grad_cos_mean: float | None = None
+    grad_cos_min: float | None = None
+    grad_l2: float | None = None
+    within_budget: bool | None = None
+
+    if ref_state is not None:
+        if ref_state["batch_digest"] != batch_digest:
+            raise ValueError("Batch digest mismatch against bf16_eager reference!")
+        step1_delta = round(relative_delta_pct(step1_loss, ref_state["step1_loss"]), 6)
+        mean_delta = round(relative_delta_pct(loss_mean, ref_state["loss_mean"]), 6)
+        gcmp = compare_grad_snapshots(step1_grads, ref_state["step1_grads"])
+        grad_cos_mean = round(gcmp["grad_cosine_sim_mean"], 6)
+        grad_cos_min = round(gcmp["grad_cosine_sim_min"], 6)
+        grad_l2 = round(gcmp["grad_l2_rel_err"], 6)
+        within_budget = (
+            abs(step1_delta) <= budget["step1_loss_max_rel_delta_pct"]
+            and abs(mean_delta) <= budget["loss_mean_max_rel_delta_pct"]
+            and grad_cos_min >= budget["grad_cosine_sim_min"]
+            and grad_l2 <= budget["grad_l2_rel_err_max"]
+        )
+    elif regime == "bf16_eager":
+        step1_delta = 0.0
+        mean_delta = 0.0
+        grad_cos_mean = 1.0
+        grad_cos_min = 1.0
+        grad_l2 = 0.0
+        within_budget = True
+
+    record = RunRecord(
+        schema_version=1,
+        timestamp_utc=datetime.now(timezone.utc).isoformat(),
+        git_sha=_git_sha(),
+        status="measured",
+        model_id=model_id,
+        regime=regime,
+        precision_mode=precision_mode,
+        gpu_name=gpu_name,
+        compute_cap=compute_cap,
+        device_type=device.type,
+        seq_len=seq_len,
+        batch_size=batch_size,
+        lora_r=lora_r,
+        warmup_steps=warmup_steps,
+        measure_steps=measure_steps,
+        repeats=repeats,
+        batch_digest_sha256=batch_digest,
+        tok_s_median=round(tok_s_median, 2),
+        tok_s_p10=round(tok_s_p10, 2),
+        tok_s_p90=round(tok_s_p90, 2),
+        step_ms_median=round(step_ms_median, 3),
+        peak_hbm_gib=round(peak_hbm_gib, 4),
+        roofline_tok_s=roofline_tok_s,
+        roofline_util_pct=roofline_util_pct,
+        roofline_regime=roofline_regime,
+        step1_loss=round(step1_loss, 6),
+        loss_mean=round(loss_mean, 6),
+        step1_loss_rel_delta_pct=step1_delta,
+        loss_mean_rel_delta_pct=mean_delta,
+        grad_cosine_sim_mean=grad_cos_mean,
+        grad_cosine_sim_min=grad_cos_min,
+        grad_l2_rel_err=grad_l2,
+        within_budget=within_budget,
+        fallback_events=tracker.events,
+    )
+
+    state = {
+        "batch_digest": batch_digest,
+        "step1_loss": step1_loss,
+        "loss_mean": loss_mean,
+        "step1_grads": step1_grads,
+    }
+
+    del model, opt
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    return record, state
+
+
+def run_sweep(
+    *,
+    model_id: str,
+    regimes: list[str],
+    seq_lens: list[int],
+    batch_sizes: list[int],
+    lora_r: int,
+    lora_alpha: float,
+    warmup_steps: int,
+    measure_steps: int,
+    repeats: int,
+    seed: int,
+    out_path: Path,
+    resume: bool,
+    device_str: str = "auto",
+    contract_path: Path | None = None,
+) -> list[RunRecord]:
+    if device_str == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(device_str)
+
+    budget = {
+        "step1_loss_max_rel_delta_pct": 0.50,
+        "loss_mean_max_rel_delta_pct": 0.50,
+        "grad_cosine_sim_min": 0.990,
+        "grad_l2_rel_err_max": 0.15,
+    }
+    if contract_path and contract_path.exists():
+        data = json.loads(contract_path.read_text(encoding="utf-8"))
+        budget.update(data.get("precision_budget", {}))
+
+    # Ensure bf16_eager runs first so every candidate has an exact reference anchor.
+    ordered_regimes = ["bf16_eager"] + [r for r in regimes if r != "bf16_eager"]
+    done = completed_keys(out_path) if resume else set()
+    written: list[RunRecord] = []
+
+    vocab_size = MODEL_PRESETS["tiny"].vocab if model_id == "tiny" else 32000
+    if model_id != "tiny":
+        from transformers import AutoConfig  # type: ignore
+
+        vocab_size = int(AutoConfig.from_pretrained(model_id).vocab_size)
+
+    for seq_len in seq_lens:
+        for batch_size in batch_sizes:
+            batches = _make_batches(
+                num_steps=max(measure_steps, warmup_steps, repeats),
+                batch_size=batch_size,
+                seq_len=seq_len,
+                vocab_size=vocab_size,
+                seed=seed + seq_len * 31 + batch_size,
+            )
+            digest = batch_digest_sha256(batches[:measure_steps])
+            ref_state: dict[str, Any] | None = None
+
+            for regime in ordered_regimes:
+                key = (model_id, regime, seq_len, batch_size, lora_r)
+                if resume and key in done and regime != "bf16_eager":
+                    continue
+                record, state = run_single_regime(
+                    model_id=model_id,
+                    regime=regime,
+                    seq_len=seq_len,
+                    batch_size=batch_size,
+                    lora_r=lora_r,
+                    lora_alpha=lora_alpha,
+                    warmup_steps=warmup_steps,
+                    measure_steps=measure_steps,
+                    repeats=repeats,
+                    seed=seed,
+                    device=device,
+                    batches=batches,
+                    batch_digest=digest,
+                    ref_state=None if regime == "bf16_eager" else ref_state,
+                    budget=budget,
+                )
+                if regime == "bf16_eager":
+                    ref_state = state
+                    if resume and key in done:
+                        continue
+                append_record(out_path, record)
+                written.append(record)
+                print(
+                    f"[{regime:18s} | seq={seq_len:4d} b={batch_size} | {record.precision_mode:8s}] "
+                    f"{record.tok_s_median:9.1f} tok/s | HBM={record.peak_hbm_gib:5.2f} GiB | "
+                    f"dLoss={record.loss_mean_rel_delta_pct:+.4f}% | "
+                    f"gCosMin={record.grad_cosine_sim_min:.5f} | budget={record.within_budget}",
+                    flush=True,
+                )
+    return written
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Run precision-cliff LoRA SFT sweep")
+    p.add_argument("--model", default="tiny", help="'tiny' (offline) or HF model id (e.g. Qwen/Qwen2.5-1.5B)")
+    p.add_argument("--regimes", nargs="+", default=list(ALL_REGIMES), choices=ALL_REGIMES)
+    p.add_argument("--seq-lens", type=int, nargs="+", default=[64])
+    p.add_argument("--batch-sizes", type=int, nargs="+", default=[2])
+    p.add_argument("--lora-r", type=int, default=8)
+    p.add_argument("--lora-alpha", type=float, default=16.0)
+    p.add_argument("--warmup", type=int, default=1)
+    p.add_argument("--steps", type=int, default=4)
+    p.add_argument("--repeats", type=int, default=3)
+    p.add_argument("--seed", type=int, default=1337)
+    p.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda", "mps"))
+    p.add_argument("--out", type=Path, default=Path("results/sweep.jsonl"))
+    p.add_argument("--resume", action="store_true")
+    p.add_argument("--contract", type=Path, default=Path("contract/phase0_contract.json"))
+    args = p.parse_args()
+
+    run_sweep(
+        model_id=args.model,
+        regimes=args.regimes,
+        seq_lens=args.seq_lens,
+        batch_sizes=args.batch_sizes,
+        lora_r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        warmup_steps=args.warmup,
+        measure_steps=args.steps,
+        repeats=args.repeats,
+        seed=args.seed,
+        out_path=args.out,
+        resume=args.resume,
+        device_str=args.device,
+        contract_path=args.contract,
+    )
+
+
+if __name__ == "__main__":
+    main()
