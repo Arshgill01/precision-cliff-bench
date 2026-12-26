@@ -8,8 +8,8 @@ against measured tok/s and peak HBM.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 import json
+from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
@@ -61,11 +61,11 @@ def detect_gpu_key(gpu_name: str) -> str | None:
         return "H200"
     if "H100" in upper:
         return "H100"
-    if "RTX PRO 6000" in upper or "G4" in upper or "BLACKWELL" in upper:
+    if "RTX PRO 6000" in upper or "G4" in upper.split():
         return "G4"
     if "A100" in upper:
         return "A100-40" if "40GB" in upper or "40G" in upper else "A100"
-    if "L4" in upper:
+    if "L4" in upper.split():
         return "L4"
     if "T4" in upper:
         return "T4"
@@ -91,7 +91,7 @@ def estimate_step(
     flops_per_tok = (4.0 + 2.0 * recompute_factor) * total_frozen_params
     total_flops = flops_per_tok * tokens
 
-    native = True
+    native = gpu.sm != "sm_75"  # T4 uses an FP16 proxy for BF16.
     if precision == "bf16":
         peak_tflops = gpu.bf16_tflops
         eff = compute_eff if compute_eff is not None else 0.65
