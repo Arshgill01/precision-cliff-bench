@@ -229,6 +229,9 @@ def run_single_regime(
 
     model: nn.Module | None = None
     opt: torch.optim.Optimizer | None = None
+    trainable: list[tuple[str, nn.Parameter]] | None = None
+    loss_fn: Any = None
+    _loss_fn: Any = None
     cuda_graph: torch.cuda.CUDAGraph | None = None
     static_inp: torch.Tensor | None = None
     static_lbl: torch.Tensor | None = None
@@ -497,9 +500,17 @@ def run_single_regime(
     finally:
         model = None
         opt = None
+        trainable = None
+        loss_fn = None
+        _loss_fn = None
         cuda_graph = None
         static_inp = None
         static_lbl = None
+        if spec.use_compile and hasattr(torch, "_dynamo"):
+            try:
+                torch._dynamo.reset()
+            except Exception:
+                pass
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
@@ -572,6 +583,7 @@ def run_sweep(
                 key = (model_id, regime, seq_len, batch_size, lora_r)
                 if resume and key in done and regime != "bf16_eager":
                     continue
+                oom_text: str | None = None
                 try:
                     record, state = run_single_regime(
                         model_id=model_id,
@@ -598,10 +610,12 @@ def run_sweep(
                     is_oom = isinstance(exc, torch.cuda.OutOfMemoryError) or "out of memory" in str(exc).lower()
                     if not is_oom:
                         raise
-                    err_text = str(exc)
+                    oom_text = str(exc)
                     if exc.__traceback__ is not None:
                         traceback.clear_frames(exc.__traceback__)
-                    exc = None  # type: ignore[assignment]
+
+                if oom_text is not None:
+                    # Run GC outside the except block so Python's active exception frame is released.
                     gc.collect()
                     if device.type == "cuda":
                         torch.cuda.empty_cache()
@@ -628,13 +642,13 @@ def run_sweep(
                         tok_s_p90=0.0,
                         step_ms_median=0.0,
                         peak_hbm_gib=0.0,
-                        error_message=f"CUDA OOM: {err_text}",
+                        error_message=f"CUDA OOM: {oom_text}",
                         notes={"optimizer": optimizer_name, "cuda_graph": use_cuda_graph},
                     )
                     append_record(out_path, err_rec)
                     written.append(err_rec)
                     print(
-                        f"[{regime:18s} | seq={seq_len:4d} b={batch_size} | ERROR   ] OOM ({err_text})",
+                        f"[{regime:18s} | seq={seq_len:4d} b={batch_size} | ERROR   ] OOM ({oom_text})",
                         flush=True,
                     )
                     continue

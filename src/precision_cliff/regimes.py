@@ -1218,7 +1218,7 @@ def make_optimizer(
 
     if use_fused and device.type == "cuda":
         try:
-            return torch.optim.AdamW(params, lr=lr, fused=True)
+            return torch.optim.AdamW(params, lr=lr, fused=True, capturable=capturable)
         except Exception as exc:
             tracker.record("adamw_fused_fallback", f"fused AdamW failed ({exc}); using standard AdamW", expected=False)
     if capturable and device.type == "cuda":
