@@ -1014,10 +1014,11 @@ def chunked_linear_cross_entropy(
                 return loss_fn(w_head.contiguous(), h_shift, y_shift)
             except Exception as exc:
                 if tracker is not None:
+                    cap = torch.cuda.get_device_capability(hidden.device)
                     tracker.record(
                         "chunked_ce_runtime_fallback",
-                        f"Liger FLCE runtime failure ({exc}); falling back to PyTorch chunked CE",
-                        expected=False,
+                        f"Liger FLCE runtime failure on sm_{cap[0]}{cap[1]} ({exc}); falling back to PyTorch chunked CE",
+                        expected=(cap < (8, 0)),
                     )
 
     # Exact PyTorch chunked linear CE without materializing full [N, V] or host-device syncs
